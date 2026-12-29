@@ -635,26 +635,39 @@ function exportData(d, scope) {
 }
 
 // ───────── 라우팅 ─────────
+// 모든 응답에 붙는 보안 헤더: 다른 사이트의 iframe 삽입 금지, 외부 스크립트 차단, 참조 주소 최소화
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'same-origin',
+  // script-src 의 sha256 값은 public/index.html 의 인라인 테마 스크립트(7번째 줄)용. 그 스크립트를 고치면 이 값도 다시 계산해야 함
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' 'sha256-V3AheOPyM+yyx32ByDyIdXi2B8vJSwaxh6EhSgZUYcc='; img-src 'self' data: https://fitwill.app; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+};
 const json = (res, code, body, headers = {}) => {
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS, ...headers });
   res.end(JSON.stringify(body));
 };
 const readBody = (req, limit = 100_000) => new Promise((resolve, reject) => {
-  let s = '';
-  req.on('data', (c) => { s += c; if (s.length > limit) { reject(bad('요청이 너무 큽니다')); req.destroy(); } });
-  req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(bad('JSON 형식이 올바르지 않습니다')); } });
+  const chunks = []; let size = 0; // 글자 수가 아니라 바이트 수로 크기를 잰다 (한글은 글자당 3바이트)
+  req.on('data', (c) => { size += c.length; if (size > limit) { reject(bad('요청이 너무 큽니다')); req.destroy(); } else chunks.push(c); });
+  req.on('end', () => { const s = Buffer.concat(chunks).toString('utf8'); try { resolve(s ? JSON.parse(s) : {}); } catch { reject(bad('JSON 형식이 올바르지 않습니다')); } });
 });
 
 async function api(req, res, url) {
   const { pathname: p, searchParams: sp } = url, m = req.method, q = Object.fromEntries(sp);
-  const body = ['POST', 'PUT'].includes(m) ? await readBody(req, p === '/api/import' ? 5_000_000 : p === '/api/day-note' || p === '/api/month-note' ? 1_000_000 : 100_000) : {};
   let r;
-  // 다른 사이트에서 보낸 쓰기 요청 차단 (Origin 이 있으면 이 서버 주소와 같아야 함)
-  if (m !== 'GET' && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw new HttpError(403, '허용되지 않은 요청 출처입니다');
+  // 다른 사이트에서 보낸 쓰기 요청 차단 (Origin 이 있으면 이 서버 주소와 같아야 함. 'null' 처럼 주소가 아닌 값도 거절)
+  if (m !== 'GET' && req.headers.origin) {
+    let originHost = null;
+    try { originHost = new URL(req.headers.origin).host; } catch { /* 주소 형식이 아님 */ }
+    if (originHost !== req.headers.host) throw new HttpError(403, '허용되지 않은 요청 출처입니다');
+  }
+  // 로그인 확인을 본문 읽기보다 먼저 한다 (로그인하지 않은 사람이 큰 요청을 보내 서버를 붙잡지 못하게)
+  const sess = p.startsWith('/api/auth/') ? null : currentSession(req);
+  if (!p.startsWith('/api/auth/') && !sess) return json(res, 401, { error: '로그인이 필요합니다' });
+  const body = ['POST', 'PUT'].includes(m) ? await readBody(req, p === '/api/import' ? 5_000_000 : p === '/api/day-note' || p === '/api/month-note' ? 1_000_000 : 100_000) : {};
   if (p.startsWith('/api/auth/')) return authApi(req, res, p, m, body);
   // ── 여기부터는 로그인한 사용자만. 세션 쿠키로 사용자를 찾고, 그 사용자의 DB만 연다 (남의 자료에는 닿을 수 없음) ──
-  const sess = currentSession(req);
-  if (!sess) return json(res, 401, { error: '로그인이 필요합니다' });
   db = userDb(sess.user.id);
   if (p === '/api/meta' && m === 'GET') return json(res, 200, { today: today(), user: sess.user, notice: '로그인한 본인 계정의 자료만 보입니다.' });
   if (p === '/api/plans' && m === 'GET') {
@@ -852,6 +865,20 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 const BAD_LOGIN = '아이디 또는 비밀번호가 올바르지 않습니다'; // 아이디가 없을 때와 비밀번호가 틀렸을 때 같은 문구
 const DUMMY_HASH = bcrypt.hashSync(randomBytes(16).toString('hex'), 10); // 없는 아이디일 때 쓰는 가짜 해시 (서버를 켤 때마다 무작위로 만듦)
 const failures = new Map(); // 로그인 연속 실패 횟수 (아이디별)
+const ipHits = new Map(); // 같은 접속 주소에서 온 시도 횟수 (키: 종류 + 주소)
+// 프록시(Render)가 붙이는 X-Forwarded-For 의 마지막 값이 프록시가 본 실제 접속 주소다 (앞쪽 값은 보내는 쪽이 꾸밀 수 있음)
+const clientIp = (req) => String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() || req.socket.remoteAddress || '?';
+function hit(key, windowMs) { // 시도 1회를 기록하고, 창 안에서 누적된 횟수를 돌려준다
+  const now = Date.now(), h = ipHits.get(key);
+  const n = h && now - h.at < windowMs ? h.n + 1 : 1;
+  ipHits.set(key, { n, at: h && now - h.at < windowMs ? h.at : now, windowMs });
+  return n;
+}
+setInterval(() => { // 오래된 기록 정리 (메모리가 계속 커지지 않게)
+  const now = Date.now();
+  for (const [k, v] of ipHits) if (now - v.at > v.windowMs) ipHits.delete(k);
+  for (const [k, v] of failures) if (now - v.at > 60_000) failures.delete(k);
+}, 60_000).unref();
 
 const cookieOf = (req, name) => {
   const m = String(req.headers.cookie || '').split(/;\s*/).find((c) => c.startsWith(name + '='));
@@ -892,6 +919,7 @@ async function authApi(req, res, p, m, body) {
   if (p === '/api/auth/me' && m === 'GET') return me ? json(res, 200, sessionJson(me)) : json(res, 401, { error: '로그인이 필요합니다' });
 
   if (p === '/api/auth/register' && m === 'POST') {
+    if (hit('register:' + clientIp(req), 10 * 60_000) > 10) throw new HttpError(429, '가입 시도가 너무 많습니다. 잠시 뒤에 다시 시도해 주세요'); // bcrypt 계산을 반복시켜 서버를 느리게 만드는 것 방지
     const { username, password } = readCreds(body);
     if (!/^[a-z0-9_]{3,30}$/.test(username)) throw bad('아이디는 영문 소문자·숫자·밑줄 3~30자여야 합니다');
     checkPassword(password);
@@ -909,8 +937,10 @@ async function authApi(req, res, p, m, body) {
 
   if (p === '/api/auth/login' && m === 'POST') {
     const { username, password } = readCreds(body);
-    const f = failures.get(username);
+    const f = failures.get(username), ip = clientIp(req);
     if (f && f.n >= 5 && Date.now() - f.at < 60_000) throw new HttpError(429, '로그인 시도가 너무 많습니다. 1분 뒤에 다시 시도해 주세요');
+    // 아이디를 바꿔 가며 시도해도 같은 주소에서는 1분에 20번까지만 (실패·성공 모두 센다)
+    if (hit('login:' + ip, 60_000) > 20) throw new HttpError(429, '로그인 시도가 너무 많습니다. 1분 뒤에 다시 시도해 주세요');
     const u = authDb.prepare('SELECT * FROM users WHERE username = ?').get(username);
     const ok = await bcrypt.compare(password, u ? u.password_hash : DUMMY_HASH); // 아이디가 없어도 같은 시간만큼 계산
     if (!u || !ok) { failures.set(username, { n: (f && Date.now() - f.at < 60_000 ? f.n : 0) + 1, at: Date.now() }); throw new HttpError(401, BAD_LOGIN); }
@@ -947,6 +977,8 @@ async function authApi(req, res, p, m, body) {
   throw new HttpError(404, '없는 주소입니다');
 }
 
+process.on('unhandledRejection', (e) => console.error('처리되지 않은 비동기 오류:', e)); // 한 요청의 오류로 서버 전체가 꺼지지 않게 기록만 남긴다
+
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
@@ -954,7 +986,7 @@ http.createServer(async (req, res) => {
     const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).replace(/^\/+/, '');
     const file = path.join(ROOT, 'public', rel);
     if (!file.startsWith(path.join(ROOT, 'public') + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) throw new HttpError(404, '없는 페이지입니다');
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' });
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', ...SECURITY_HEADERS });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
     if (e instanceof HttpError) return json(res, e.code, { error: e.message });

@@ -2,7 +2,7 @@
 // 모든 사용자 입력은 esc()를 거쳐 텍스트로만 그린다 (스크립트 문자열도 그대로 보임)
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const $ = (s) => document.querySelector(s);
-const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const WD = ['일', '월', '화', '수', '목', '금', '토'];
 const PR = { 1: '높음', 2: '보통', 3: '낮음' };
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
 
@@ -201,6 +201,7 @@ function renderMain() {
   let h = `<div class="top"><h2>${mo + 1}월 <span>${m.getUTCFullYear()}</span></h2>
     <div class="seg"><button class="${month ? 'on' : ''}" data-act="cv" data-k="month">월</button><button class="${month ? '' : 'on'}" data-act="cv" data-k="week">주</button><button data-act="cv" data-k="year">연</button></div>
     <button class="ico" data-act="nav" data-n="-1">‹</button><button class="btn" data-act="goto" data-d="${S.today}">오늘</button><button class="ico" data-act="nav" data-n="1">›</button>
+    <button type="button" class="btn pri" data-act="new" data-d="${S.day || S.today}">+ 이벤트 추가</button>
     </div>`;
   h += `<div class="mgrid ${month ? '' : 'wk'}"><div class="mhead">${WD.map((w, i) => `<div class="mh ${i === 0 ? 'sun' : ''}">${w}</div>`).join('')}</div>`;
   const diff = (a, b) => Math.round((toD(a) - toD(b)) / 86400000);
@@ -832,7 +833,8 @@ function renderYear(main) { yearImpl(main).catch((e) => toast(e.message)); }
 async function yearImpl(main) {
   const y = S.day.slice(0, 4), pad = (n) => String(n).padStart(2, '0');
   const head = `<div class="top"><h2>${y}년</h2><div class="seg"><button data-act="cv" data-k="month">월</button><button data-act="cv" data-k="week">주</button><button class="on" data-act="cv" data-k="year">연</button></div>
-    <button class="ico" data-act="nav" data-n="-1">‹</button><button class="btn" data-act="goto" data-d="${S.today}">오늘</button><button class="ico" data-act="nav" data-n="1">›</button></div>`;
+    <button class="ico" data-act="nav" data-n="-1">‹</button><button class="btn" data-act="goto" data-d="${S.today}">오늘</button><button class="ico" data-act="nav" data-n="1">›</button>
+    <button type="button" class="btn pri" data-act="new" data-d="${S.day || S.today}">+ 이벤트 추가</button></div>`;
   main.innerHTML = head + '<div class="muted" style="padding:20px">불러오는 중…</div>';
   const [tr, dl] = await Promise.all([api(`/tasks?from=${y}-01-01&to=${y}-12-31&sort=due`), api(`/diary-list?from=${y}-01-01&to=${y}-12-31`)]);
   if (S.cv !== 'year' || S.view !== 'calendar' || S.day.slice(0, 4) !== y) return;
